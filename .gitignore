@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Java compiled output (excluded from day 1)
+*.class
+
+# Virtual environment
+venv/
+.venv/
+env/
+
+# Dataset files — never commit raw or processed data
+# Run setup_data.py to download; data_agent.py to process
+data/raw/
+data/processed/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Claude
+.claude/
+
+# pytest cache
+.pytest_cache/
