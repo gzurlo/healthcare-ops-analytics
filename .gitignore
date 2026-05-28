@@ -8,7 +8,7 @@ dist/
 build/
 .eggs/
 
-# Java compiled output (excluded from day 1)
+# Compiled output
 *.class
 
 # Virtual environment
