@@ -2,13 +2,11 @@
 data_agent.py — Load, filter, and prepare CMS Hospital Compare data.
 
 Source priority (checked in order at runtime):
-  1. data/processed/*.parquet  — NY-filtered cache from a previous run
-  2. data/raw/*.parquet        — Full US CMS data; filtered here to NY
-  3. Synthetic fallback        — 200 realistic hospitals generated in-memory
-
-All four output DataFrames use CMS column names and long format for measure
-tables (one row per measure per facility).  analytics/pipeline.py (Day 2)
-transforms these into wide, analysis-ready tables.
+  1. data/processed/*.parquet  — NY-filtered wide-format cache from a previous run
+  2. data/raw/*.parquet        — Full US CMS data; filtered to NY then run through
+                                 analytics.pipeline to produce wide tables
+  3. Synthetic fallback        — 200 realistic hospitals generated in-memory,
+                                 also run through analytics.pipeline
 
 Usage (standalone):
     python data_agent.py
@@ -16,9 +14,9 @@ Usage (standalone):
 Returns via DataAgent.run():
     {
         "hospitals":    DataFrame  — 1 row per NY facility (wide, ~191 rows)
-        "ed_measures":  DataFrame  — 1 row per measure per ED facility (long)
-        "readmissions": DataFrame  — 1 row per readmission measure per facility (long)
-        "satisfaction": DataFrame  — 1 row per HCAHPS measure per facility (long)
+        "ed_measures":  DataFrame  — 1 row per ED facility (wide: op_18b_score, etc.)
+        "readmissions": DataFrame  — 1 row per facility (wide: readm_30_ami, flags, etc.)
+        "satisfaction": DataFrame  — 1 row per facility (wide: h_star_rating, scores, etc.)
         "source":       str        — "processed" | "raw" | "synthetic"
         "n_hospitals":  int
         "duration_s":   float
@@ -58,6 +56,7 @@ from config import (
     COMPARE_WORSE,
     COMPARE_NA,
 )
+from analytics.pipeline import run_pipeline
 
 # ---------------------------------------------------------------------------
 # Column subsets kept after loading from raw
@@ -130,7 +129,8 @@ class DataAgent:
 
         elif self._raw_exist():
             print("  [DataAgent] Source: raw  (data/raw/ — filtering to NY…)")
-            tables = self._load_from_raw()
+            raw_tables = self._load_from_raw()
+            tables = run_pipeline(**raw_tables)
             self._save_processed(tables)
             source = "raw"
 
@@ -139,7 +139,8 @@ class DataAgent:
                 "  [DataAgent] Source: synthetic  "
                 "(run setup_data.py to use real CMS data)"
             )
-            tables = self._synthetic_fallback()
+            raw_tables = self._synthetic_fallback()
+            tables = run_pipeline(**raw_tables)
             self._save_processed(tables)
             source = "synthetic"
 
@@ -155,12 +156,24 @@ class DataAgent:
     # ------------------------------------------------------------------
 
     def _processed_exist(self) -> bool:
-        return all(p.exists() for p in (
-            PROCESSED_HOSPITALS,
-            PROCESSED_ED_MEASURES,
-            PROCESSED_READMISSIONS,
-            PROCESSED_SATISFACTION,
-        ))
+        """Return True only if all four processed parquets exist in wide format.
+
+        Reads only the parquet column schema (no data rows) to verify that
+        ed_measures contains the wide-format sentinel column ``op_18b_score``.
+        This detects stale long-format files and triggers re-processing.
+        """
+        paths = (
+            PROCESSED_HOSPITALS, PROCESSED_ED_MEASURES,
+            PROCESSED_READMISSIONS, PROCESSED_SATISFACTION,
+        )
+        if not all(p.exists() for p in paths):
+            return False
+        try:
+            import pyarrow.parquet as pq
+            schema = pq.read_schema(PROCESSED_ED_MEASURES)
+            return "op_18b_score" in schema.names
+        except Exception:
+            return False
 
     def _raw_exist(self) -> bool:
         return all(p.exists() for p in (
@@ -189,13 +202,14 @@ class DataAgent:
     def _load_from_raw(self) -> dict:
         """Read raw US-wide parquets, filter to NY, select key columns.
 
-        Output DataFrames are in the same format as the CMS source:
-          - hospitals:    wide (one row per facility — CMS general info is already wide)
+        Output DataFrames retain CMS column names and formats:
+          - hospitals:    wide (one row per facility — already wide in CMS source)
           - ed_measures:  long (one row per measure per facility)
           - readmissions: long (one row per measure per facility)
           - satisfaction: long (one row per measure per facility)
 
-        analytics/pipeline.py (Day 2) pivots the long tables to wide.
+        Type coercion and long→wide pivoting are handled by run_pipeline()
+        in analytics/pipeline.py, called immediately after this method returns.
         """
 
         # --- Hospital General Information ---
@@ -205,12 +219,6 @@ class DataAgent:
             [_safe_cols(raw_h, _HOSPITAL_COLS)]
             .copy()
             .reset_index(drop=True)
-        )
-        hospitals["emergency_services"] = (
-            hospitals["emergency_services"].astype(str).str.upper() == "YES"
-        )
-        hospitals["hospital_overall_rating"] = pd.to_numeric(
-            hospitals["hospital_overall_rating"], errors="coerce"
         )
 
         # --- Timely & Effective Care — ED measures ---
@@ -278,9 +286,14 @@ class DataAgent:
     def _synthetic_fallback(self) -> dict:
         """Generate 200 synthetic NY hospitals with realistic distributions.
 
-        Produces the same four DataFrames in the same format as the raw path
-        so all downstream code (analytics/pipeline.py, SQL queries, tests)
-        works identically regardless of source.
+        Produces DataFrames in the same CMS string format as the raw path
+        so analytics/pipeline.py transforms them identically regardless of
+        whether the source is real CMS data or synthetic data.
+
+        Specifically:
+          - emergency_services uses "Yes"/"No" strings (not Python bool)
+          - hospital_overall_rating uses "1"–"5" or "Not Available" strings
+          - all measure scores are strings ("22.5", "Not Available", etc.)
         """
         rng = np.random.default_rng(SYNTHETIC_SEED)
         n   = SYNTHETIC_N_HOSPITALS
@@ -310,11 +323,15 @@ class DataAgent:
         has_ed = rng.random(n) < 0.78   # ~78% have emergency services
 
         # CMS ratings: 29% Not Available in NY data
-        is_rated   = rng.random(n) > 0.29
+        # Use CMS string format ("3", "Not Available") so pipeline.py treats
+        # synthetic data identically to real raw CMS data.
+        is_rated    = rng.random(n) > 0.29
         rating_vals = rng.choice([1, 2, 3, 4, 5], size=n,
                                   p=[0.155, 0.338, 0.254, 0.113, 0.140])
-        ratings = [float(v) if r else np.nan
-                   for v, r in zip(rating_vals, is_rated)]
+        ratings = [
+            str(int(v)) if r else "Not Available"
+            for v, r in zip(rating_vals, is_rated)
+        ]
 
         hospitals = pd.DataFrame({
             "facility_id":        fids,
@@ -329,7 +346,8 @@ class DataAgent:
             ],
             "hospital_type":      list(h_types),
             "hospital_ownership": list(h_owners),
-            "emergency_services": list(has_ed),
+            # CMS string format: "Yes" / "No"  (pipeline converts to bool)
+            "emergency_services": ["Yes" if h else "No" for h in has_ed],
             "hospital_overall_rating": ratings,
             "count_of_readm_measures_better":      rng.integers(0, 4, n).tolist(),
             "count_of_readm_measures_no_different": rng.integers(0, 5, n).tolist(),
@@ -502,11 +520,34 @@ def _safe_cols(df: pd.DataFrame, cols: list[str]) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def _print_summary(result: dict) -> None:
-    """Print a formatted summary of the loaded tables."""
+    """Print a formatted summary of the loaded wide-format tables."""
     h   = result["hospitals"]
     ed  = result["ed_measures"]
     rm  = result["readmissions"]
     sat = result["satisfaction"]
+
+    # Build key-info strings safe for wide format
+    h_info = (
+        f"{h['hospital_type'].nunique()} types · "
+        f"{h['hospital_ownership'].nunique()} ownership categories"
+        if "hospital_type" in h.columns else f"{h.shape[1]} columns"
+    )
+    ed_info = (
+        f"op_18b non-null: {ed['op_18b_score'].notna().sum():,}  |  "
+        f"edv categories: {ed['edv_category'].nunique()}"
+        if "op_18b_score" in ed.columns else f"{ed.shape[1]} columns"
+    )
+    rm_info = (
+        f"worse: {rm['n_conditions_worse'].sum():,} total  |  "
+        f"better: {rm['n_conditions_better'].sum():,} total"
+        if "n_conditions_worse" in rm.columns else f"{rm.shape[1]} columns"
+    )
+    sat_info = (
+        f"star non-null: {sat['h_star_rating'].notna().sum():,}  |  "
+        f"mean star: {sat['h_star_rating'].mean():.2f}"
+        if "h_star_rating" in sat.columns and sat["h_star_rating"].notna().any()
+        else "no star ratings available"
+    )
 
     try:
         from rich.table import Table
@@ -514,41 +555,22 @@ def _print_summary(result: dict) -> None:
 
         console = Console()
         tbl = Table(
-            title=f"DataAgent — {result['source'].upper()}  "
-                  f"({result['n_hospitals']} NY facilities  |  {result['duration_s']:.3f}s)",
+            title=(
+                f"DataAgent — {result['source'].upper()}  "
+                f"({result['n_hospitals']} NY facilities  |  {result['duration_s']:.3f}s)"
+            ),
             title_style="bold cyan",
         )
-        tbl.add_column("Table",       style="cyan",  min_width=14)
-        tbl.add_column("Rows",        justify="right")
-        tbl.add_column("Facilities",  justify="right")
-        tbl.add_column("Key info",    style="dim")
+        tbl.add_column("Table",      style="cyan", min_width=14)
+        tbl.add_column("Rows",       justify="right")
+        tbl.add_column("Facilities", justify="right")
+        tbl.add_column("Key info",   style="dim")
 
-        tbl.add_row(
-            "hospitals",
-            f"{len(h):,}",
-            f"{h['facility_id'].nunique():,}",
-            f"{h['hospital_type'].nunique()} types · "
-            f"{h['hospital_ownership'].nunique()} ownership categories",
-        )
-        tbl.add_row(
-            "ed_measures",
-            f"{len(ed):,}",
-            f"{ed['facility_id'].nunique():,}",
-            f"{ed['measure_id'].nunique()} measures "
-            f"({', '.join(sorted(ed['measure_id'].unique()))})",
-        )
-        tbl.add_row(
-            "readmissions",
-            f"{len(rm):,}",
-            f"{rm['facility_id'].nunique():,}",
-            f"{rm['measure_id'].nunique()} condition measures",
-        )
-        tbl.add_row(
-            "satisfaction",
-            f"{len(sat):,}",
-            f"{sat['facility_id'].nunique():,}",
-            f"{sat['hcahps_measure_id'].nunique()} HCAHPS measures",
-        )
+        tbl.add_row("hospitals",    f"{len(h):,}", f"{h['facility_id'].nunique():,}",  h_info)
+        tbl.add_row("ed_measures",  f"{len(ed):,}", f"{ed['facility_id'].nunique():,}", ed_info)
+        tbl.add_row("readmissions", f"{len(rm):,}", f"{rm['facility_id'].nunique():,}", rm_info)
+        tbl.add_row("satisfaction", f"{len(sat):,}", f"{sat['facility_id'].nunique():,}", sat_info)
+
         console.print()
         console.print(tbl)
         console.print()
@@ -556,10 +578,10 @@ def _print_summary(result: dict) -> None:
     except ImportError:
         # Plain-text fallback when rich is not installed
         print(f"\n  Source: {result['source']}  |  {result['n_hospitals']} hospitals")
-        print(f"  hospitals:    {len(h):,} rows")
-        print(f"  ed_measures:  {len(ed):,} rows")
-        print(f"  readmissions: {len(rm):,} rows")
-        print(f"  satisfaction: {len(sat):,} rows\n")
+        print(f"  hospitals:    {len(h):,} rows × {h.shape[1]} cols")
+        print(f"  ed_measures:  {len(ed):,} rows × {ed.shape[1]} cols")
+        print(f"  readmissions: {len(rm):,} rows × {rm.shape[1]} cols")
+        print(f"  satisfaction: {len(sat):,} rows × {sat.shape[1]} cols\n")
 
 
 def main() -> None:
